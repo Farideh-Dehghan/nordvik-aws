@@ -1,0 +1,402 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Nordvik Fastigheter AB - Webb. Launch Template (WordPress installeras
+  automatiskt och identiskt), Application Load Balancer och Auto Scaling
+  over tva Availability Zones med malbaserad och schemalagd skalning.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+    AllowedPattern: '^[a-z0-9-]+$'
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  WordPressVersion:
+    Type: String
+    Default: 6.8.1
+    Description: Last version sa att alla servrar blir identiska
+  MinSize:
+    Type: Number
+    Default: 2
+    Description: Minst en server per AZ
+  MaxSize:
+    Type: Number
+    Default: 6
+    Description: 120 samtidiga / 30 per server = 4, plus marginal
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+  PeakMinSize:
+    Type: Number
+    Default: 4
+    Description: Minsta antal servrar under manadsskiftet (25:e till 2:a)
+  CpuTargetPercent:
+    Type: Number
+    Default: 50
+    Description: Malvarde for genomsnittlig CPU (skalar ut innan larmgransen 70 %)
+
+Resources:
+  # ---------------- Loggrupper (med retention) ----------------
+  AccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/${Prefix}/web/access'
+      RetentionInDays: 30
+  ErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/${Prefix}/web/error'
+      RetentionInDays: 30
+  BackupLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/${Prefix}/web/backup'
+      RetentionInDays: 30
+
+  # ---------------- Launch Template ----------------
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${Prefix}-web-lt'
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name:
+            Fn::ImportValue: !Sub '${Prefix}-WebInstanceProfileName'
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub '${Prefix}-WebSG'
+        MetadataOptions:
+          HttpTokens: required          # IMDSv2
+          HttpEndpoint: enabled
+          InstanceMetadataTags: disabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 10, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        Monitoring: {Enabled: true}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: Name, Value: !Sub '${Prefix}-web'}, {Key: Project, Value: !Ref Prefix}]
+          - ResourceType: volume
+            Tags: [{Key: Name, Value: !Sub '${Prefix}-web-disk'}, {Key: Project, Value: !Ref Prefix}]
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # Nordvik webbserver - kors automatiskt vid start. Alla servrar blir identiska.
+              set -euxo pipefail
+              exec > >(tee -a /var/log/nordvik-userdata.log) 2>&1
+
+              REGION=${AWS::Region}
+              EFS_ID=${EfsId}
+              DB_HOST=${DbHost}
+              SECRET_ARN=${DbSecretArn}
+              BUCKET=${BackupBucket}
+              WP_VERSION=${WordPressVersion}
+
+              # --- 1. Signalering och overvakning forst (sa att fel syns) ---
+              dnf -y install aws-cfn-bootstrap amazon-cloudwatch-agent
+              trap '/opt/aws/bin/cfn-signal -e 1 --stack ${AWS::StackName} --resource WebAsg --region ${AWS::Region}' ERR
+
+              cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'EOF'
+              {
+                "agent": {"metrics_collection_interval": 60},
+                "metrics": {
+                  "namespace": "Nordvik/Web",
+                  "append_dimensions": {
+                    "AutoScalingGroupName": "${!aws:AutoScalingGroupName}",
+                    "InstanceId": "${!aws:InstanceId}"
+                  },
+                  "aggregation_dimensions": [["AutoScalingGroupName"]],
+                  "metrics_collected": {
+                    "mem":  {"measurement": ["mem_used_percent"]},
+                    "disk": {"measurement": ["used_percent"], "resources": ["/"], "drop_device": true}
+                  }
+                },
+                "logs": {
+                  "logs_collected": {
+                    "files": {
+                      "collect_list": [
+                        {"file_path": "/var/log/httpd/access_log", "log_group_name": "/${Prefix}/web/access", "log_stream_name": "{instance_id}"},
+                        {"file_path": "/var/log/httpd/error_log", "log_group_name": "/${Prefix}/web/error", "log_stream_name": "{instance_id}"},
+                        {"file_path": "/var/log/nordvik-backup.log", "log_group_name": "/${Prefix}/web/backup", "log_stream_name": "{instance_id}"},
+                        {"file_path": "/var/log/nordvik-userdata.log", "log_group_name": "/${Prefix}/web/bootstrap", "log_stream_name": "{instance_id}"}
+                      ]
+                    }
+                  }
+                }
+              }
+              EOF
+              /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s \
+                -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+              # --- 2. Paket ---
+              dnf -y install httpd php php-fpm php-mysqli php-json amazon-efs-utils mariadb105 cronie
+              dnf -y install php-gd php-mbstring php-xml || true
+
+              # --- 3. Delad lagring (EFS) ---
+              mkdir -p /mnt/efs
+              echo "$EFS_ID:/ /mnt/efs efs _netdev,tls 0 0" >> /etc/fstab
+              for i in $(seq 1 30); do mount /mnt/efs && break; sleep 10; done
+              mountpoint -q /mnt/efs
+              mkdir -p /mnt/efs/uploads
+
+              # --- 4. WordPress (last version) ---
+              cd /tmp
+              curl -fsSL -o wordpress.tar.gz "https://wordpress.org/wordpress-$WP_VERSION.tar.gz"
+              tar xzf wordpress.tar.gz
+              rm -rf /var/www/html/*
+              cp -a wordpress/. /var/www/html/
+
+              # --- 5. wp-config.php skapas EN gang pa EFS (samma nycklar pa alla servrar) ---
+              (
+                flock -x 9
+                if [ ! -f /mnt/efs/wp-config.php ]; then
+                  SECRET=$(aws secretsmanager get-secret-value --region $REGION --secret-id $SECRET_ARN --query SecretString --output text)
+                  DB_USER=$(echo "$SECRET" | python3 -c 'import sys,json;print(json.load(sys.stdin)["username"])')
+                  DB_PASS=$(echo "$SECRET" | python3 -c 'import sys,json;print(json.load(sys.stdin)["password"])')
+                  key() { openssl rand -base64 48 | tr -d '\n'; }
+                  cat > /mnt/efs/wp-config.php <<EOF
+              <?php
+              define('DB_NAME', 'wordpress');
+              define('DB_USER', '$DB_USER');
+              define('DB_PASSWORD', '$DB_PASS');
+              define('DB_HOST', '$DB_HOST');
+              define('DB_CHARSET', 'utf8mb4');
+              define('DB_COLLATE', '');
+              define('AUTH_KEY', '$(key)');
+              define('SECURE_AUTH_KEY', '$(key)');
+              define('LOGGED_IN_KEY', '$(key)');
+              define('NONCE_KEY', '$(key)');
+              define('AUTH_SALT', '$(key)');
+              define('SECURE_AUTH_SALT', '$(key)');
+              define('LOGGED_IN_SALT', '$(key)');
+              define('NONCE_SALT', '$(key)');
+              \$table_prefix = 'wp_';
+              define('WP_DEBUG', false);
+              define('FS_METHOD', 'direct');
+              define('DISALLOW_FILE_EDIT', true);
+              if (isset(\$_SERVER['HTTP_X_FORWARDED_PROTO']) && \$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') { \$_SERVER['HTTPS'] = 'on'; }
+              if ( ! defined('ABSPATH') ) { define('ABSPATH', '/var/www/html/'); }
+              require_once ABSPATH . 'wp-settings.php';
+              EOF
+                  chmod 640 /mnt/efs/wp-config.php
+                fi
+              ) 9>/mnt/efs/.init.lock
+
+              ln -sf /mnt/efs/wp-config.php /var/www/html/wp-config.php
+              rm -rf /var/www/html/wp-content/uploads
+              ln -s /mnt/efs/uploads /var/www/html/wp-content/uploads
+              chown -R apache:apache /var/www/html /mnt/efs/uploads /mnt/efs/wp-config.php
+
+              # --- 6. Apache/PHP-harding ---
+              sed -i '/<Directory "\/var\/www\/html">/,/<\/Directory>/ s/AllowOverride None/AllowOverride All/' /etc/httpd/conf/httpd.conf
+              sed -i '/<Directory "\/var\/www\/html">/,/<\/Directory>/ s/Options Indexes FollowSymLinks/Options FollowSymLinks/' /etc/httpd/conf/httpd.conf
+              printf 'ServerTokens Prod\nServerSignature Off\n' > /etc/httpd/conf.d/nordvik-security.conf
+              printf 'upload_max_filesize = 64M\npost_max_size = 64M\nexpose_php = Off\n' > /etc/php.d/99-nordvik.ini
+
+              # --- 7. Backup till S3 (en server per natt, laser losenord fran Secrets Manager) ---
+              cat > /etc/nordvik.env <<EOF
+              REGION=$REGION
+              DB_HOST=$DB_HOST
+              SECRET_ARN=$SECRET_ARN
+              BUCKET=$BUCKET
+              EOF
+              cat > /usr/local/bin/nordvik-backup.sh <<'EOF'
+              #!/bin/bash
+              set -euo pipefail
+              source /etc/nordvik.env
+              TODAY=$(date +%F)
+              exec 9>/mnt/efs/.backup.lock
+              flock -n 9 || exit 0
+              [ -f /mnt/efs/.backup-done-$TODAY ] && { echo "$(date -Is) redan gjord idag"; exit 0; }
+              SECRET=$(aws secretsmanager get-secret-value --region $REGION --secret-id $SECRET_ARN --query SecretString --output text)
+              DB_USER=$(echo "$SECRET" | python3 -c 'import sys,json;print(json.load(sys.stdin)["username"])')
+              export MYSQL_PWD=$(echo "$SECRET" | python3 -c 'import sys,json;print(json.load(sys.stdin)["password"])')
+              mysqldump -h $DB_HOST -u $DB_USER --single-transaction --routines wordpress | gzip \
+                | aws s3 cp - s3://$BUCKET/db/wordpress-$TODAY.sql.gz --region $REGION
+              tar czf - -C /mnt/efs uploads | aws s3 cp - s3://$BUCKET/files/uploads-$TODAY.tar.gz --region $REGION
+              touch /mnt/efs/.backup-done-$TODAY
+              find /mnt/efs -maxdepth 1 -name '.backup-done-*' -mtime +3 -delete
+              echo "$(date -Is) backup OK: db/wordpress-$TODAY.sql.gz files/uploads-$TODAY.tar.gz"
+              EOF
+              chmod 750 /usr/local/bin/nordvik-backup.sh
+              touch /var/log/nordvik-backup.log
+              echo "30 1 * * * root /usr/local/bin/nordvik-backup.sh >> /var/log/nordvik-backup.log 2>&1" > /etc/cron.d/nordvik-backup
+
+              # --- 8. Starta tjanster, halsokontroll sist ---
+              echo OK > /var/www/html/health.html
+              systemctl enable --now php-fpm httpd crond
+
+              /opt/aws/bin/cfn-signal -e 0 --stack ${AWS::StackName} --resource WebAsg --region ${AWS::Region}
+            - EfsId:
+                Fn::ImportValue: !Sub '${Prefix}-EfsId'
+              DbHost:
+                Fn::ImportValue: !Sub '${Prefix}-DbEndpoint'
+              DbSecretArn:
+                Fn::ImportValue: !Sub '${Prefix}-DbSecretArn'
+              BackupBucket:
+                Fn::ImportValue: !Sub '${Prefix}-BackupBucketName'
+
+  # ---------------- Application Load Balancer ----------------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${Prefix}-alb'
+      Scheme: internet-facing
+      Type: application
+      Subnets: !Split [',', {'Fn::ImportValue': !Sub '${Prefix}-PublicSubnets'}]
+      SecurityGroups:
+        - Fn::ImportValue: !Sub '${Prefix}-AlbSG'
+      LoadBalancerAttributes:
+        - {Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true'}
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${Prefix}-web-tg'
+      VpcId:
+        Fn::ImportValue: !Sub '${Prefix}-VpcId'
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckPath: /health.html
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: {HttpCode: '200'}
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  # Defense in depth: WordPress-admin nas bara fran kontorsnatet (AdminCidr fran IAM-stacken)
+  AllowAdminFromOffice:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: {Values: ['/wp-admin/*', '/wp-login.php']}
+        - Field: source-ip
+          SourceIpConfig:
+            Values:
+              - Fn::ImportValue: !Sub '${Prefix}-AdminCidr'
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  AllowPublicAjax:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 15
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: {Values: ['/wp-admin/admin-ajax.php']}
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  BlockAdminElsewhere:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: {Values: ['/wp-admin/*', '/wp-login.php', '/xmlrpc.php']}
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: '403'
+            ContentType: text/plain
+            MessageBody: 'Administration ar endast tillaten fran Nordviks kontorsnat.'
+
+  # ---------------- Auto Scaling ----------------
+  WebAsg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    CreationPolicy:
+      ResourceSignal:
+        Count: !Ref DesiredCapacity
+        Timeout: PT25M
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT20M
+        WaitOnResourceSignals: true
+    Properties:
+      AutoScalingGroupName: !Sub '${Prefix}-web-asg'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+      VPCZoneIdentifier: !Split [',', {'Fn::ImportValue': !Sub '${Prefix}-AppSubnets'}]
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 600
+      MetricsCollection:
+        - Granularity: 1Minute
+      Tags:
+        - {Key: Name, Value: !Sub '${Prefix}-web', PropagateAtLaunch: true}
+
+  CpuTargetTracking:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebAsg
+      PolicyType: TargetTrackingScaling
+      EstimatedInstanceWarmup: 300
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: !Ref CpuTargetPercent
+
+  # Proaktiv skalning infor manadsskiftet (25:e - 2:a)
+  MonthEndScaleUp:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !Ref WebAsg
+      Recurrence: '0 6 25 * *'
+      TimeZone: Europe/Stockholm
+      MinSize: !Ref PeakMinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref PeakMinSize
+
+  MonthEndScaleDown:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !Ref WebAsg
+      Recurrence: '0 6 3 * *'
+      TimeZone: Europe/Stockholm
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+
+Outputs:
+  PortalUrl:
+    Value: !Sub 'http://${LoadBalancer.DNSName}'
+  AsgName:
+    Value: !Ref WebAsg
+    Export: {Name: !Sub '${Prefix}-AsgName'}
+  LoadBalancerFullName:
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export: {Name: !Sub '${Prefix}-AlbFullName'}
+  TargetGroupFullName:
+    Value: !GetAtt TargetGroup.TargetGroupFullName
+    Export: {Name: !Sub '${Prefix}-TgFullName'}

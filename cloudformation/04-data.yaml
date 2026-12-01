@@ -1,0 +1,124 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Nordvik Fastigheter AB - Data. RDS MySQL (Multi-AZ, krypterad, privat)
+  med losenord i Secrets Manager, samt EFS for delade uppladdade filer.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+    AllowedPattern: '^[a-z0-9-]+$'
+  DbInstanceClass:
+    Type: String
+    Default: db.t3.micro
+  DbAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    Description: GB. Databasen ar ca 2 GB och vaxer ~100 MB/man.
+  DbMultiAZ:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: true = standby i andra AZ (kravet att klara att en AZ faller bort)
+  DbBackupRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 35
+
+Resources:
+  # ---------------- Hemlighet for databasen ----------------
+  # Unikt namn per stack (Secrets Manager haller kvar raderade namn i upp till 30 dagar).
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub
+        - '${Prefix}-db-credentials-${Suffix}'
+        - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref 'AWS::StackId']]]]
+      Description: Inloggning till nordvik-db (las av webbservrarnas IAM-roll)
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "nordvikadmin"}'
+        GenerateStringKey: password
+        PasswordLength: 24
+        ExcludePunctuation: true
+
+  # ---------------- RDS ----------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${Prefix}-db-subnets'
+      DBSubnetGroupDescription: Isolerade databas-subnat i tva AZ
+      SubnetIds: !Split [',', {'Fn::ImportValue': !Sub '${Prefix}-DbSubnets'}]
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${Prefix}-db'
+      Engine: mysql
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: !Ref DbAllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: !Ref DbMultiAZ
+      DBName: wordpress
+      MasterUsername: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:username}}'
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub '${Prefix}-DbSG'
+      PubliclyAccessible: false
+      BackupRetentionPeriod: !Ref DbBackupRetentionDays
+      PreferredBackupWindow: '01:00-01:30'
+      PreferredMaintenanceWindow: 'sun:02:00-sun:02:30'
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: true
+      DeletionProtection: false
+      Tags:
+        - {Key: Name, Value: !Sub '${Prefix}-db'}
+
+  # ---------------- EFS (delade uppladdade filer) ----------------
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    DeletionPolicy: Delete
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: bursting
+      LifecyclePolicies:
+        - TransitionToIA: AFTER_30_DAYS
+      FileSystemTags:
+        - {Key: Name, Value: !Sub '${Prefix}-efs'}
+
+  MountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Select [0, !Split [',', {'Fn::ImportValue': !Sub '${Prefix}-AppSubnets'}]]
+      SecurityGroups:
+        - Fn::ImportValue: !Sub '${Prefix}-EfsSG'
+
+  MountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Select [1, !Split [',', {'Fn::ImportValue': !Sub '${Prefix}-AppSubnets'}]]
+      SecurityGroups:
+        - Fn::ImportValue: !Sub '${Prefix}-EfsSG'
+
+Outputs:
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+    Export: {Name: !Sub '${Prefix}-DbEndpoint'}
+  DbInstanceId:
+    Value: !Ref Database
+    Export: {Name: !Sub '${Prefix}-DbInstanceId'}
+  DbSecretArn:
+    Value: !Ref DbSecret
+    Export: {Name: !Sub '${Prefix}-DbSecretArn'}
+  EfsId:
+    Value: !Ref FileSystem
+    Export: {Name: !Sub '${Prefix}-EfsId'}

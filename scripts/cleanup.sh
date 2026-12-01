@@ -51,6 +51,9 @@ delete_stack "${PREFIX}-s3"
 
 delete_stack "${PREFIX}-network"
 
+# Loggrupp som CloudWatch-agenten skapar sjalv (ligger utanfor stackarna)
+aws logs delete-log-group --region "$REGION" --log-group-name "/${PREFIX}/web/bootstrap" 2>/dev/null || true
+
 echo ">> Kontroll av kvarvarande kostnadsdrivare:"
 aws ec2 describe-nat-gateways --region "$REGION" --filter Name=state,Values=available,pending \
   --query 'NatGateways[].NatGatewayId' --output text
