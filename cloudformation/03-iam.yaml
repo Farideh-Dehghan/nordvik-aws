@@ -1,0 +1,195 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Nordvik Fastigheter AB - IAM enligt least privilege.
+  IT-drift (3 personer, full admin men endast fran kontorsnatet),
+  extern konsult (endast lasratt), samt roll/instance profile for
+  webbservrarna (inga lagrade nycklar).
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+    AllowedPattern: '^[a-z0-9-]+$'
+  AdminCidr:
+    Type: String
+    Description: >
+      Natet som administrativ atkomst far ske fran.
+      Under arbetet: din egen IP/32. Vid driftsattning: 198.51.100.0/24.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$'
+  InitialPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+    Description: Tillfalligt startlosenord for anvandarna (maste bytas vid forsta inloggning)
+
+Resources:
+  # ================= Grupper =================
+  ItDriftGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub '${Prefix}-itdrift'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AdministratorAccess
+      Policies:
+        # Defense in depth: aven med giltigt losenord nekas alla anrop
+        # som inte kommer fran kontorsnatet.
+        - PolicyName: !Sub '${Prefix}-deny-outside-office'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DenyAllOutsideOfficeNetwork
+                Effect: Deny
+                Action: '*'
+                Resource: '*'
+                Condition:
+                  NotIpAddress: {'aws:SourceIp': [!Ref AdminCidr]}
+                  Bool: {'aws:ViaAWSService': 'false'}
+
+  KonsultGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub '${Prefix}-konsult'
+      Policies:
+        - PolicyName: !Sub '${Prefix}-konsult-readonly'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadInstancesAlarmsLogs
+                Effect: Allow
+                Action:
+                  - ec2:Describe*
+                  - autoscaling:Describe*
+                  - elasticloadbalancing:Describe*
+                  - rds:Describe*
+                  - rds:ListTagsForResource
+                  - cloudwatch:Describe*
+                  - cloudwatch:Get*
+                  - cloudwatch:List*
+                  - logs:Describe*
+                  - logs:Get*
+                  - logs:FilterLogEvents
+                  - logs:StartQuery
+                  - logs:StopQuery
+                  - cloudformation:Describe*
+                  - cloudformation:List*
+                Resource: '*'
+              - Sid: ManageOwnPassword
+                Effect: Allow
+                Action:
+                  - iam:ChangePassword
+                  - iam:GetUser
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:user/${!aws:username}'
+              - Sid: ReadPasswordPolicy
+                Effect: Allow
+                Action: iam:GetAccountPasswordPolicy
+                Resource: '*'
+
+  # ================= Anvandare =================
+  Drift1:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub '${Prefix}-drift-1'
+      Groups: [!Ref ItDriftGroup]
+      LoginProfile: {Password: !Ref InitialPassword, PasswordResetRequired: true}
+
+  Drift2:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub '${Prefix}-drift-2'
+      Groups: [!Ref ItDriftGroup]
+      LoginProfile: {Password: !Ref InitialPassword, PasswordResetRequired: true}
+
+  Drift3:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub '${Prefix}-drift-3'
+      Groups: [!Ref ItDriftGroup]
+      LoginProfile: {Password: !Ref InitialPassword, PasswordResetRequired: true}
+
+  Konsult1:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub '${Prefix}-konsult-1'
+      Groups: [!Ref KonsultGroup]
+      LoginProfile: {Password: !Ref InitialPassword, PasswordResetRequired: true}
+
+  # ================= Roll for webbservrarna =================
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Prefix}-web-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Administration via Session Manager i stallet for SSH (ingen port 22 oppen)
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        # CloudWatch Agent: skicka minne, disk och loggar
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: !Sub '${Prefix}-backup-s3'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListBackupBucket
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  Fn::ImportValue: !Sub '${Prefix}-BackupBucketArn'
+              - Sid: ReadWriteBackups
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub
+                  - '${Arn}/*'
+                  - Arn:
+                      Fn::ImportValue: !Sub '${Prefix}-BackupBucketArn'
+              - Sid: ExplicitDenyDelete
+                Effect: Deny
+                Action:
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:DeleteBucket
+                  - s3:PutLifecycleConfiguration
+                  - s3:PutBucketPolicy
+                  - s3:PutBucketVersioning
+                Resource:
+                  - Fn::ImportValue: !Sub '${Prefix}-BackupBucketArn'
+                  - !Sub
+                    - '${Arn}/*'
+                    - Arn:
+                        Fn::ImportValue: !Sub '${Prefix}-BackupBucketArn'
+        - PolicyName: !Sub '${Prefix}-read-db-secret'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadDbSecretOnly
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Prefix}-db-*'
+
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub '${Prefix}-web-profile'
+      Roles: [!Ref WebRole]
+
+Outputs:
+  WebInstanceProfileArn:
+    Value: !GetAtt WebInstanceProfile.Arn
+    Export: {Name: !Sub '${Prefix}-WebInstanceProfileArn'}
+  WebInstanceProfileName:
+    Value: !Ref WebInstanceProfile
+    Export: {Name: !Sub '${Prefix}-WebInstanceProfileName'}
+  WebRoleArn:
+    Value: !GetAtt WebRole.Arn
+    Export: {Name: !Sub '${Prefix}-WebRoleArn'}
+  AdminCidr:
+    Value: !Ref AdminCidr
+    Export: {Name: !Sub '${Prefix}-AdminCidr'}
+  ConsoleSignInUrl:
+    Value: !Sub 'https://${AWS::AccountId}.signin.aws.amazon.com/console'

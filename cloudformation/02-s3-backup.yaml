@@ -1,0 +1,76 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Nordvik Fastigheter AB - S3-bucket for backup av databas och filer.
+  Data i eu-north-1 (Sverige), krypterad, ej publik, versionerad,
+  automatisk radering efter 30 dagar via lifecycle.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: nordvik
+    AllowedPattern: '^[a-z0-9-]+$'
+  Username:
+    Type: String
+    AllowedPattern: '^[a-z0-9-]+$'
+    Description: Ditt anvandarnamn (gor bucketnamnet globalt unikt)
+  Serial:
+    Type: String
+    Default: '01'
+    AllowedPattern: '^[0-9]{2}$'
+  RetentionDays:
+    Type: Number
+    Default: 30
+    Description: Antal dagar backup sparas
+
+Resources:
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub '${Prefix}-backup-${Username}-${Serial}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      # Versionering: om en server skriver over en fil finns den gamla versionen kvar.
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-backups
+            Status: Enabled
+            ExpirationInDays: !Ref RetentionDays
+            NoncurrentVersionExpiration: {NoncurrentDays: !Ref RetentionDays}
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 7}
+      Tags:
+        - {Key: Name, Value: !Sub '${Prefix}-backup'}
+
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt BackupBucket.Arn
+              - !Sub '${BackupBucket.Arn}/*'
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
+
+Outputs:
+  BucketName:
+    Value: !Ref BackupBucket
+    Export: {Name: !Sub '${Prefix}-BackupBucketName'}
+  BucketArn:
+    Value: !GetAtt BackupBucket.Arn
+    Export: {Name: !Sub '${Prefix}-BackupBucketArn'}
