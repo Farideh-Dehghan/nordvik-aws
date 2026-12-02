@@ -23,9 +23,12 @@ Parameters:
     Description: true = standby i andra AZ (kravet att klara att en AZ faller bort)
   DbBackupRetentionDays:
     Type: Number
-    Default: 30
+    Default: 1
     MinValue: 1
     MaxValue: 35
+    Description: >
+      Automatiska RDS-snapshots (dagar). Kontot (free plan) tillater max 1 dag.
+      Kravet pa 30 dagars backup uppfylls av den nattliga backupen till S3.
 
 Resources:
   # ---------------- Hemlighet for databasen ----------------
