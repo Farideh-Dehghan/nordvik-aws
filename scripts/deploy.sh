@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Nordvik - driftsatter hela miljon fran repot i ratt ordning.
 # Kors i AWS CloudShell (eu-north-1) fran repots rotkatalog:
-#   bash scripts/deploy.sh            # alla stackar
+#   ADMIN_CIDR=x.x.x.x/32 ALERT_EMAIL=namn@exempel.se bash scripts/deploy.sh   # alla stackar
 #   bash scripts/deploy.sh web        # bara en stack (network|s3|iam|data|web|monitoring)
 set -euo pipefail
 
@@ -10,9 +10,10 @@ PREFIX="nordvik"
 REGION="eu-north-1"
 USERNAME="farideh"            # gor S3-bucketnamnet globalt unikt
 SERIAL="01"
-ADMIN_CIDR="1.2.3.4/32"       # Under arbetet: din IP/32. Vid driftsattning: 198.51.100.0/24
-ALERT_EMAIL="din.epost@example.com"  # Under arbetet: din e-post. Vid driftsattning: Nordviks driftmejl
+ADMIN_CIDR="${ADMIN_CIDR:-1.2.3.4/32}"       # Under arbetet: din IP/32. Vid driftsattning: 198.51.100.0/24
+ALERT_EMAIL="${ALERT_EMAIL:-din.epost@example.com}"  # Under arbetet: din e-post. Vid driftsattning: Nordviks driftmejl
 DB_MULTI_AZ="true"
+DB_BACKUP_DAYS="1"           # RDS-snapshots. Free plan-konto tillater max 1 dag; 30 dagars backup ligger i S3
 # ============================
 
 ONLY="${1:-all}"
@@ -24,7 +25,10 @@ stack_exists() {
 want() { [[ "$ONLY" == "all" || "$ONLY" == "$1" ]]; }
 
 if want iam && [[ "$ADMIN_CIDR" == "1.2.3.4/32" ]]; then
-  echo "Andra ADMIN_CIDR i scripts/deploy.sh till din egen IP forst." >&2; exit 1
+  echo "Satt ADMIN_CIDR forst, t.ex: ADMIN_CIDR=x.x.x.x/32 bash scripts/deploy.sh" >&2; exit 1
+fi
+if want monitoring && [[ "$ALERT_EMAIL" == "din.epost@example.com" ]]; then
+  echo "Satt ALERT_EMAIL forst, t.ex: ALERT_EMAIL=namn@exempel.se bash scripts/deploy.sh" >&2; exit 1
 fi
 
 if want network; then
@@ -54,7 +58,7 @@ fi
 if want data; then
   echo ">> data (RDS Multi-AZ + EFS) - tar ca 15-25 minuter"
   $CFN --stack-name "${PREFIX}-data" --template-file cloudformation/04-data.yaml \
-    --parameter-overrides Prefix="$PREFIX" DbMultiAZ="$DB_MULTI_AZ" --tags Project="$PREFIX"
+    --parameter-overrides Prefix="$PREFIX" DbMultiAZ="$DB_MULTI_AZ" DbBackupRetentionDays="$DB_BACKUP_DAYS" --tags Project="$PREFIX"
 fi
 
 if want web; then
