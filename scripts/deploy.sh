@@ -2,7 +2,7 @@
 # Nordvik - driftsatter hela miljon fran repot i ratt ordning.
 # Kors i AWS CloudShell (eu-north-1) fran repots rotkatalog:
 #   ADMIN_CIDR=x.x.x.x/32 ALERT_EMAIL=namn@exempel.se bash scripts/deploy.sh   # alla stackar
-#   bash scripts/deploy.sh web        # bara en stack (network|s3|iam|data|web|monitoring)
+#   bash scripts/deploy.sh web        # bara en stack (network|s3|iam|data|web|monitoring|budget)
 set -euo pipefail
 
 # ======== PARAMETRAR ========
@@ -27,7 +27,7 @@ want() { [[ "$ONLY" == "all" || "$ONLY" == "$1" ]]; }
 if want iam && [[ "$ADMIN_CIDR" == "1.2.3.4/32" ]]; then
   echo "Satt ADMIN_CIDR forst, t.ex: ADMIN_CIDR=x.x.x.x/32 bash scripts/deploy.sh" >&2; exit 1
 fi
-if want monitoring && [[ "$ALERT_EMAIL" == "din.epost@example.com" ]]; then
+if { want monitoring || want budget; } && [[ "$ALERT_EMAIL" == "din.epost@example.com" ]]; then
   echo "Satt ALERT_EMAIL forst, t.ex: ALERT_EMAIL=namn@exempel.se bash scripts/deploy.sh" >&2; exit 1
 fi
 
@@ -68,8 +68,15 @@ if want web; then
 fi
 
 if want monitoring && [[ -f cloudformation/06-monitoring.yaml ]]; then
-  echo ">> monitoring (larm, SNS, dashboard, budget)"
+  echo ">> monitoring (larm, SNS, dashboard)"
   $CFN --stack-name "${PREFIX}-monitoring" --template-file cloudformation/06-monitoring.yaml \
+    --parameter-overrides Prefix="$PREFIX" AlertEmail="$ALERT_EMAIL" --tags Project="$PREFIX"
+fi
+
+if want budget; then
+  echo ">> budget (120 USD/man med larm) - i us-east-1, dar AWS Budgets stods i CloudFormation"
+  aws cloudformation deploy --region us-east-1 --no-fail-on-empty-changeset \
+    --stack-name "${PREFIX}-budget" --template-file cloudformation/07-budget.yaml \
     --parameter-overrides Prefix="$PREFIX" AlertEmail="$ALERT_EMAIL" --tags Project="$PREFIX"
 fi
 

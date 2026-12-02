@@ -28,14 +28,15 @@ cloudformation/
   03-iam.yaml       IT-drift (admin endast från kontorsnätet), konsult (läs), roll för servrar
   04-data.yaml      RDS MySQL Multi-AZ + Secrets Manager, EFS med mount targets i båda AZ
   05-web.yaml       Launch Template (WordPress + CloudWatch Agent + backup), ALB, Auto Scaling
-  06-monitoring.yaml SNS till driftmejl, larm CPU/minne/disk, dashboard, budget 120 USD
+  06-monitoring.yaml SNS till driftmejl, larm CPU/minne/disk, dashboard
+  07-budget.yaml    Månadsbudget 120 USD med larm (us-east-1, där Budgets stöds i CloudFormation)
 scripts/
   deploy.sh         Driftsätter alla stackar i rätt ordning (eller en enskild)
   cleanup.sh        Tar bort allt i omvänd ordning
 ```
 
 Stackarna kopplas ihop med CloudFormation exports (`Fn::ImportValue`), så ordningen är
-network → s3 → iam → data → web → monitoring.
+network → s3 → iam → data → web → monitoring (+ budget i us-east-1).
 
 ## Driftsättning (AWS CloudShell, eu-north-1)
 

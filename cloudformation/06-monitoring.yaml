@@ -2,7 +2,8 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Nordvik Fastigheter AB - Central monitorering. SNS-amne med e-post till
   driften, larm for CPU, minne och disk (webbservrar), larm for databas och
-  lastbalanserare, CloudWatch-dashboard samt budget med larm (max 120 USD/man).
+  lastbalanserare samt CloudWatch-dashboard. Budgeten ligger i 07-budget.yaml
+  (AWS Budgets kan bara skapas via CloudFormation i us-east-1).
 
 Parameters:
   Prefix:
@@ -13,9 +14,6 @@ Parameters:
     Type: String
     Description: Under arbetet din egen e-post. Vid driftsattning Nordviks driftmejl.
     AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
-  MonthlyBudgetUsd:
-    Type: Number
-    Default: 120
   CpuThreshold:
     Type: Number
     Default: 70
@@ -230,33 +228,6 @@ Resources:
         - Asg: {'Fn::ImportValue': !Sub '${Prefix}-AsgName'}
           Alb: {'Fn::ImportValue': !Sub '${Prefix}-AlbFullName'}
           Db: {'Fn::ImportValue': !Sub '${Prefix}-DbInstanceId'}
-
-  # ---------------- Budget ----------------
-  MonthlyBudget:
-    Type: AWS::Budgets::Budget
-    Properties:
-      Budget:
-        BudgetName: !Sub '${Prefix}-manadsbudget'
-        BudgetType: COST
-        TimeUnit: MONTHLY
-        BudgetLimit:
-          Amount: !Ref MonthlyBudgetUsd
-          Unit: USD
-      NotificationsWithSubscribers:
-        - Notification:
-            NotificationType: ACTUAL
-            ComparisonOperator: GREATER_THAN
-            Threshold: 80
-            ThresholdType: PERCENTAGE
-          Subscribers:
-            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
-        - Notification:
-            NotificationType: FORECASTED
-            ComparisonOperator: GREATER_THAN
-            Threshold: 100
-            ThresholdType: PERCENTAGE
-          Subscribers:
-            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail}
 
 Outputs:
   AlertTopicArn:
