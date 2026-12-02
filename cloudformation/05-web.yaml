@@ -222,10 +222,12 @@ Resources:
               export MYSQL_PWD=$(echo "$SECRET" | python3 -c 'import sys,json;print(json.load(sys.stdin)["password"])')
               mysqldump -h $DB_HOST -u $DB_USER --single-transaction --routines wordpress | gzip \
                 | aws s3 cp - s3://$BUCKET/db/wordpress-$TODAY.sql.gz --region $REGION
-              tar czf - -C /mnt/efs uploads | aws s3 cp - s3://$BUCKET/files/uploads-$TODAY.tar.gz --region $REGION
+              # Filer: inkrementell synk (bara nya/andrade filer laddas upp). Versionering i
+              # bucketen behaller tidigare versioner i 30 dagar. Ingen --delete (rollen far inte radera).
+              aws s3 sync /mnt/efs/uploads s3://$BUCKET/files/uploads/ --region $REGION --only-show-errors
               touch /mnt/efs/.backup-done-$TODAY
               find /mnt/efs -maxdepth 1 -name '.backup-done-*' -mtime +3 -delete
-              echo "$(date -Is) backup OK: db/wordpress-$TODAY.sql.gz files/uploads-$TODAY.tar.gz"
+              echo "$(date -Is) backup OK: db/wordpress-$TODAY.sql.gz + synk av files/uploads/"
               EOF
               chmod 750 /usr/local/bin/nordvik-backup.sh
               touch /var/log/nordvik-backup.log
